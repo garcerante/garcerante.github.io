@@ -150,7 +150,7 @@ main{grid-row:2;grid-column:1;position:relative;display:flex;flex-direction:colu
 .wov .vm{position:absolute;top:4px;bottom:4px;background:var(--accent);opacity:.5;pointer-events:none}
 .ln[data-t]{position:relative}
 .vtag{position:absolute;left:-42px;top:auto;bottom:.15em;font-size:15px;font-weight:700;line-height:1;padding:3px 5px;border-radius:999px;border:1px solid var(--border);background:var(--surface);cursor:pointer;opacity:.85}
-.vtag.vm{color:#3b82f6}.vtag.vf{color:#e0559a}.vtag.vb{color:var(--muted)}
+.vtag.vm{color:#3b82f6}.vtag.vf{color:#e0559a}.vtag.vb{color:var(--muted)}.vtag.vx{color:var(--muted);border-style:dashed;opacity:.6}
 .ln.mine{background:linear-gradient(90deg,var(--accent-soft),transparent 70%);border-radius:6px}
 #btnFade.pulse{animation:vpulse 1s ease-in-out infinite}
 #countIn{position:absolute;top:18px;right:28px;z-index:5;pointer-events:none;min-width:1.6em;text-align:center;font-size:84px;font-weight:800;line-height:1;color:var(--accent);
@@ -290,7 +290,7 @@ footer.collapsed .fbody{display:none}
 </head>
 <body>
 <header>
-  <div class="brand" title="Escenario v20 · 16-dic-2026"><span class="dot"></span>Escenario <span class="muted" style="font-weight:400;font-size:11px">v20</span></div>
+  <div class="brand" title="Escenario v21 · 17-dic-2026"><span class="dot"></span>Escenario <span class="muted" style="font-weight:400;font-size:11px">v21</span></div>
   <button class="ghost" id="btnLib" title="Biblioteca y setlist">☰ Biblioteca</button>
   <div class="songhead"><b id="hTitle">Sin canción</b><span class="muted" id="hArtist"></span></div>
   <div class="group" title="Transponer (acordes y pista de audio)">
@@ -5246,23 +5246,39 @@ async function setDuet(deck, mode){
 }
 function markVoices(){
   const s = curSong(); const el = $('#lyrics');
-  $$('.vtag', el).forEach(x => x.remove());
+  $$('.vtag', el).forEach(x => x.remove()); $$('.ln.mine', el).forEach(x => x.classList.remove('mine'));
   if (!s || !s.duet || !s.voices) return;
   for (const {t, el: ln} of S.timed){
-    const w = voiceAt(s, t + 0.01); if (!w) continue;
-    const tag = document.createElement('button'); tag.className = 'vtag v' + w; tag.dataset.t = t;
-    tag.textContent = w === 'm' ? '♂' : w === 'f' ? '♀' : '⚭';
-    tag.title = (w === s.duet ? 'La cantas tú' : w === 'b' ? 'Cantan los dos (su voz queda a medio volumen)' : 'La canta la grabación') + ' · clic para cambiar (él → ella → ambos)';
-    if (w === s.duet) ln.classList.add('mine'); else ln.classList.remove('mine');
+    const w = voiceAt(s, t + 0.01);
+    const tag = document.createElement('button'); tag.className = 'vtag v' + (w || 'x'); tag.dataset.t = t;
+    tag.textContent = w === 'm' ? '♂' : w === 'f' ? '♀' : w === 'b' ? '⚭' : '?';
+    tag.title = (!w ? 'Sin asignar (suena la grabación)' : w === s.duet ? 'La cantas tú' : w === 'b' ? 'Cantan los dos (su voz queda a medio volumen)' : 'La canta la grabación') + ' · clic para cambiar solo esta línea (él → ella → ambos)';
+    if (w && w === s.duet) ln.classList.add('mine');
     ln.prepend(tag);
   }
+}
+// give [a, b) its own voice, splitting whatever segments overlap it
+function setVoiceRange(song, a, b, w){
+  const out = [];
+  for (const sg of song.voices.segs){
+    if (sg.t1 <= a || sg.t0 >= b){ out.push(sg); continue; }
+    if (sg.t0 < a) out.push({...sg, t1: a});
+    if (sg.t1 > b) out.push({...sg, t0: b});
+  }
+  out.push({t0: +a.toFixed(3), t1: +b.toFixed(3), w});
+  song.voices.segs = out.sort((x, y) => x.t0 - y.t0);
 }
 document.addEventListener('click', async e => {
   const tag = e.target.closest('.vtag'); if (!tag) return;
   e.preventDefault(); e.stopPropagation();
   const s = curSong(); if (!s || !s.voices) return;
-  const t = +tag.dataset.t + 0.01, sg = s.voices.segs.find(x => t >= x.t0 && t < x.t1); if (!sg) return;
-  sg.w = {m: 'f', f: 'b', b: 'm'}[sg.w] || 'm';
+  // only this line: from its start to the start of the next line
+  const t = +tag.dataset.t, times = S.timed.map(x => x.t).sort((p, q) => p - q);
+  const next = times.find(x => x > t + 0.05);
+  const cur = s.voices.segs.find(x => t + 0.01 >= x.t0 && t + 0.01 < x.t1);
+  const end = next ?? (cur ? Math.max(cur.t1, t + 1) : t + 8);
+  const w = {m: 'f', f: 'b', b: 'm'}[voiceAt(s, t + 0.01)] || 'm';
+  setVoiceRange(s, t, end, w);
   await saveSong(s); markVoices(); for (const d of DECKS) if (d.song && d.song.id === s.id){ d.song = s; d.applyVoice(); }
 }, true);
 
@@ -5923,7 +5939,7 @@ function openSettings(opts){
         <kbd>Esc</kbd><span>Detener pads y silenciar loops</span>
         <kbd>V</kbd><span>Silenciar / activar la voz principal · <kbd>C</kbd> silenciar / activar los coros (canciones analizadas)</span>
       </div>
-      <p class="muted" style="font-size:12px;margin-top:16px"><b>Escenario v20</b> (16-dic-2026). Tras subir una versión nueva a GitHub, recarga con ⌘⇧R para no usar la anterior en caché.<br>${CLOUD.m.enabled ? 'Tus canciones se guardan en este navegador y en tu Google Drive.' : 'Pistas, letras y sonidos se guardan solo en este navegador. Conecta Google Drive (arriba) o exporta un respaldo desde la Biblioteca.'}<br>Cambio de tono: SoundTouch (LGPL 2.1), © Olli Parviainen y colaboradores.</p>
+      <p class="muted" style="font-size:12px;margin-top:16px"><b>Escenario v21</b> (17-dic-2026). Tras subir una versión nueva a GitHub, recarga con ⌘⇧R para no usar la anterior en caché.<br>${CLOUD.m.enabled ? 'Tus canciones se guardan en este navegador y en tu Google Drive.' : 'Pistas, letras y sonidos se guardan solo en este navegador. Conecta Google Drive (arriba) o exporta un respaldo desde la Biblioteca.'}<br>Cambio de tono: SoundTouch (LGPL 2.1), © Olli Parviainen y colaboradores.</p>
     </div>
     <div class="mfoot"><button class="primary" id="sClose">Listo</button></div>`, {wide:false});
   const q = x => $(x, m.el);
