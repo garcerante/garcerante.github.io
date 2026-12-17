@@ -290,7 +290,7 @@ footer.collapsed .fbody{display:none}
 </head>
 <body>
 <header>
-  <div class="brand" title="Escenario v19 · 28-nov-2026"><span class="dot"></span>Escenario <span class="muted" style="font-weight:400;font-size:11px">v19</span></div>
+  <div class="brand" title="Escenario v20 · 16-dic-2026"><span class="dot"></span>Escenario <span class="muted" style="font-weight:400;font-size:11px">v20</span></div>
   <button class="ghost" id="btnLib" title="Biblioteca y setlist">☰ Biblioteca</button>
   <div class="songhead"><b id="hTitle">Sin canción</b><span class="muted" id="hArtist"></span></div>
   <div class="group" title="Transponer (acordes y pista de audio)">
@@ -4474,6 +4474,13 @@ if (anWorker) anWorker.onmessage = e => { const j = anJobs.get(e.data.id); if (!
 function detectChordsAsync(L, R, sr){
   return new Promise((resolve, reject) => { if (!anWorker) return reject(new Error('Sin Worker')); const id = uid(); anJobs.set(id, {resolve, reject}); anWorker.postMessage({id, L, R, sr}); });
 }
+function encodeWavI16(i16, sr){   // interleaved stereo 16-bit (little-endian platforms)
+  const n = i16.length / 2, h = new ArrayBuffer(44), v = new DataView(h);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o+i, s.charCodeAt(i)); };
+  w(0,'RIFF'); v.setUint32(4, 36 + n*4, true); w(8,'WAVE'); w(12,'fmt '); v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,2,true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr*4, true); v.setUint16(32,4,true); v.setUint16(34,16,true); w(36,'data'); v.setUint32(40, n*4, true);
+  return new Blob([h, i16], {type:'audio/wav'});
+}
 function encodeWavStereo(L, R, sr){
   const n = L.length, buf = new ArrayBuffer(44 + n*4), v = new DataView(buf);
   const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o+i, s.charCodeAt(i)); };
@@ -4784,6 +4791,55 @@ const Analyzer = {
       J.finish('Listo: ahora puedes apagar la voz principal (V) y dejar los coros (C), o al revés.', true);
     } catch(e){ console.error(e); J.mark('bv', 'err'); J.finish('Error: ' + friendlyErr(e), false); }
   },
+  // Long audio: separate voice (and backing vocals) 3 minutes at a time with overlapping context,
+  // writing straight into 16-bit stems so a 20-minute popurrí fits in memory.
+  async separateLong(L, R, J, check, notes){
+    const sr = 44100, n = L.length, CH = 180 * sr, OV = 3 * sr, XF = Math.round(0.25 * sr);
+    const nCh = Math.ceil(n / CH);
+    J.step('dl1', 0); const proc = await (window.__AI_MOCK ? window.__AI_MOCK.demucs() : AI.loadDemucs(p => J.step('dl1', p))); check();
+    let kara = null;
+    if (S.settings.aiBacking !== false){
+      try { J.msg('Descargando modelo de coros (53 MB, solo la 1.ª vez)…'); kara = await (window.__AI_MOCK && window.__AI_MOCK.kara ? window.__AI_MOCK.kara() : AI.loadKara(() => {})); J.msg(''); }
+      catch(e){ if (e.message === '__cancel') throw e; console.warn('Modelo de coros no disponible', e); kara = null; J.msg(''); }
+    }
+    if (!kara) J.mark('bv', 'skip');
+    const inst = new Int16Array(n * 2), voc = new Int16Array(n * 2), back = kara ? new Int16Array(n * 2) : null;
+    const chord = new Float32Array(Math.floor(n / 4)), voc16 = new Float32Array(Math.ceil(n * 16000 / sr));
+    const put = (buf, i, l, r, w) => { const o = 2 * i; if (w < 1){ l = l * w + buf[o] / 32767 * (1 - w); r = r * w + buf[o + 1] / 32767 * (1 - w); }
+      buf[o] = (l > 1 ? 1 : l < -1 ? -1 : l) * 32767; buf[o + 1] = (r > 1 ? 1 : r < -1 ? -1 : r) * 32767; };
+    const t0 = performance.now(); let karaFail = false;
+    for (let c = 0; c < nCh; c++){
+      check();
+      const s0 = c * CH, s1 = Math.min(n, s0 + CH), a = Math.max(0, s0 - OV), b = Math.min(n, s1 + OV);
+      J.msg(`Parte ${c + 1} de ${nCh}`);
+      proc.onProgress = ({progress}) => { const p = (c + progress * (kara ? 0.75 : 1)) / nCh; J.step('sep', p); const el = (performance.now() - t0) / 1000; if (p > 0.02) J.msg(`Parte ${c + 1} de ${nCh} · faltan aprox. ` + fmtT(el / p - el)); };
+      const parts = await proc.separate(L.slice(a, b), R.slice(a, b)); check();
+      let bk = null;
+      if (kara && !karaFail){
+        try { bk = await kara.separate(parts.vocals.left, parts.vocals.right, p => J.step('sep', (c + 0.75 + p * 0.25) / nCh)); }
+        catch(e){ if (e.message === '__cancel') throw e; console.warn('Coros fallaron en la parte', c + 1, e); karaFail = true; notes.push('Los coros no se pudieron separar en toda la canción.'); }
+        check();
+      }
+      // write the central region (plus a short tail that the next part blends into)
+      const w0 = s0, w1 = Math.min(n, s1 + (c + 1 < nCh ? XF : 0)), d = parts.drums, bs = parts.bass, ot = parts.other, vo = parts.vocals;
+      for (let i = w0; i < w1; i++){
+        const j = i - a, w = c > 0 && i < s0 + XF ? (i - s0 + 0.5) / XF : 1;
+        put(inst, i, d.left[j] + bs.left[j] + ot.left[j], d.right[j] + bs.right[j] + ot.right[j], w);
+        const bl = bk ? bk.left[j] : 0, br = bk ? bk.right[j] : 0;
+        put(voc, i, vo.left[j] - bl, vo.right[j] - br, w);
+        if (back) put(back, i, bl, br, w);
+      }
+      // chord input (bass + other) at 11.025 kHz, and the voice at 16 kHz for the lyrics
+      for (let i = Math.ceil(w0 / 4); i < Math.floor(Math.min(n, s1) / 4); i++){ let x = 0; for (let k = 0; k < 4; k++){ const j = 4 * i + k - a; x += bs.left[j] + bs.right[j] + ot.left[j] + ot.right[j]; } chord[i] = x / 8; }
+      const vsl = new Float32Array(b - a), vsr = new Float32Array(b - a);
+      for (let j = 0; j < b - a; j++){ vsl[j] = vo.left[j] - (bk ? bk.left[j] : 0); vsr[j] = vo.right[j] - (bk ? bk.right[j] : 0); }
+      const v16 = await resampleMono([vsl, vsr], sr, 16000), o16 = Math.round(a * 16000 / sr);
+      for (let i = Math.round(s0 * 16000 / sr); i < Math.min(voc16.length, Math.round(s1 * 16000 / sr)); i++){ const j = i - o16; if (j >= 0 && j < v16.length) voc16[i] = v16[j]; }
+      await new Promise(z => setTimeout(z, 0));
+    }
+    J.mark('sep', 'done'); if (kara && !karaFail) J.mark('bv', 'done'); J.msg('');
+    return {inst, voc, back: karaFail ? null : back, chord, voc16};
+  },
   async run(id){
     const song = S.songs.get(id); if (!song || !song.track || song.track.type !== 'file') return;
     const J = jobPanel(song.title);
@@ -4795,10 +4851,25 @@ const Analyzer = {
       const ab = await decodeAt(asset.blob, 44100);
       const L = ab.getChannelData(0), R = ab.numberOfChannels > 1 ? ab.getChannelData(1) : ab.getChannelData(0);
       const dur = ab.duration; check();
-      if (dur > 15 * 60) throw new Error('El audio dura más de 15 minutos');
-      let parts = null;
+      if (dur > 30 * 60) throw new Error('El audio dura más de 30 minutos');
+      let parts = null, chunk = null;   // chunk: long songs (popurrís) are separated in 3-minute pieces to keep memory in check
+      const LONG = window.__LONG_SEC || 9 * 60;
+      if (dur > LONG){
+        try { chunk = await this.separateLong(L, R, J, check, notes); }
+        catch(e){ if (e.message === '__cancel') throw e; console.warn('Separación por partes falló', e); J.mark('dl1', 'skip'); J.mark('sep', 'err', 'no disponible'); J.mark('bv', 'skip'); notes.push('No se pudo separar la voz (' + friendlyErr(e) + '); se usó la mezcla completa.'); chunk = null; }
+        if (chunk){
+          J.step('save');
+          const base = song.title.replace(/[^\w\- ]+/g, '').slice(0, 40) || 'cancion';
+          const instId = await storeAsset(new File([encodeWavI16(chunk.inst, 44100)], base + ' (pista).wav', {type:'audio/wav'})); chunk.inst = null;
+          const vocId = await storeAsset(new File([encodeWavI16(chunk.voc, 44100)], base + (chunk.back ? ' (voz principal).wav' : ' (voz).wav'), {type:'audio/wav'})); chunk.voc = null;
+          const backId = chunk.back ? await storeAsset(new File([encodeWavI16(chunk.back, 44100)], base + ' (coros).wav', {type:'audio/wav'})) : null; chunk.back = null;
+          const old = song.stems; song.stems = backId ? {inst: instId, voc: vocId, back: backId} : {inst: instId, voc: vocId};
+          if (old){ for (const a of [old.inst, old.voc, old.back].filter(Boolean)){ DB.del('assets', a); decodedCache.delete(a); } }
+          await saveSong(song);
+        }
+      }
       // 1) voice separation
-      try {
+      if (!chunk && dur <= LONG) try {
         J.step('dl1', 0); const proc = await (window.__AI_MOCK ? window.__AI_MOCK.demucs() : AI.loadDemucs(p => J.step('dl1', p))); check();
         J.step('sep', 0); const t0 = performance.now();
         proc.onProgress = ({progress}) => { J.step('sep', progress); const el = (performance.now() - t0) / 1000; if (progress > 0.02) J.msg('Faltan aprox. ' + fmtT(el / progress - el)); };
@@ -4822,7 +4893,7 @@ const Analyzer = {
           if (e.message === '__cancel') throw e;
           console.warn('Separación de coros falló', e); J.mark('bv', 'err', 'no disponible'); lead = null; back = null; J.msg('');
         }
-      } else J.mark('bv', 'skip');
+      } else if (!chunk) J.mark('bv', 'skip');
       // 2) save stems
       if (parts){
         J.step('save');
@@ -4836,23 +4907,24 @@ const Analyzer = {
         const old = song.stems; song.stems = backId ? {inst: instId, voc: vocId, back: backId} : {inst: instId, voc: vocId};
         if (old){ for (const a of [old.inst, old.voc, old.back].filter(Boolean)){ DB.del('assets', a); decodedCache.delete(a); } }
         await saveSong(song);
-      } else J.mark('save', 'skip');
+      } else if (!chunk) J.mark('save', 'skip');
       check();
       // 3) chords: bass + other (no drums, no voice) — or full mix
       J.step('chords');
-      let cL, cR;
-      if (parts){ const n = L.length; cL = new Float32Array(n); cR = new Float32Array(n);
+      let cL, cR, csr = 44100;
+      if (chunk){ cL = chunk.chord; cR = null; csr = 11025; }
+      else if (parts){ const n = L.length; cL = new Float32Array(n); cR = new Float32Array(n);
         for (let i = 0; i < n; i++){ cL[i] = parts.bass.left[i] + parts.other.left[i]; cR[i] = parts.bass.right[i] + parts.other.right[i]; } }
       else { cL = L.slice(); cR = R.slice(); }
-      const chords = await detectChordsAsync(cL, cR, 44100); check();
+      const chords = await detectChordsAsync(cL, cR, csr); check(); cL = cR = null;
       // 4) lyrics
       let words = [], phraseList = [];
       try {
         J.step('dl2', 0); const asr = await (window.__AI_MOCK ? window.__AI_MOCK.whisper() : AI.loadWhisper(S.settings.aiQuality, p => J.step('dl2', p))); check();
         J.step('lyr', 0);
         const vsrc = lead || (parts && parts.vocals);
-        const vocMono = await resampleMono(vsrc ? [vsrc.left, vsrc.right] : [L, R], 44100, 16000);
-        const phrases = AN_vocalPhrases(vocMono, 16000, parts ? {} : {rel:0.3});
+        const vocMono = chunk ? chunk.voc16 : await resampleMono(vsrc ? [vsrc.left, vsrc.right] : [L, R], 44100, 16000);
+        const phrases = AN_vocalPhrases(vocMono, 16000, (parts || chunk) ? {} : {rel:0.3});
         const lang = S.settings.aiLang;
         phraseList = phrases.map(p => ({t0: p.t0, t1: p.t1, text: ''}));
         let wordMode = true;
@@ -4910,7 +4982,7 @@ const Analyzer = {
         } else notes.push('No pude sincronizar tu letra con el audio; la dejé tal cual.');
       } else notes.push('Se conservó tu letra; no se pudo transcribir el audio para sincronizarla.');
       fresh.stems = song.stems || fresh.stems;
-      fresh.analysis = {date: new Date().toISOString(), chords: chords.segments, key: chords.key, words, phrases: phraseList, model: S.settings.aiQuality, separated: !!parts};
+      fresh.analysis = {date: new Date().toISOString(), chords: chords.segments, key: chords.key, words, phrases: phraseList, model: S.settings.aiQuality, separated: !!(parts || chunk)};
       fresh.scrollStart = null; fresh.scrollEnd = null;
       await saveSong(fresh);
       for (const d of DECKS) if (d.song && d.song.id === id){ if (!d.playing) await d.load(fresh); else { d.song = fresh; toast('La voz separada se activará cuando detengas la pista.'); } }
@@ -5851,7 +5923,7 @@ function openSettings(opts){
         <kbd>Esc</kbd><span>Detener pads y silenciar loops</span>
         <kbd>V</kbd><span>Silenciar / activar la voz principal · <kbd>C</kbd> silenciar / activar los coros (canciones analizadas)</span>
       </div>
-      <p class="muted" style="font-size:12px;margin-top:16px"><b>Escenario v19</b> (28-nov-2026). Tras subir una versión nueva a GitHub, recarga con ⌘⇧R para no usar la anterior en caché.<br>${CLOUD.m.enabled ? 'Tus canciones se guardan en este navegador y en tu Google Drive.' : 'Pistas, letras y sonidos se guardan solo en este navegador. Conecta Google Drive (arriba) o exporta un respaldo desde la Biblioteca.'}<br>Cambio de tono: SoundTouch (LGPL 2.1), © Olli Parviainen y colaboradores.</p>
+      <p class="muted" style="font-size:12px;margin-top:16px"><b>Escenario v20</b> (16-dic-2026). Tras subir una versión nueva a GitHub, recarga con ⌘⇧R para no usar la anterior en caché.<br>${CLOUD.m.enabled ? 'Tus canciones se guardan en este navegador y en tu Google Drive.' : 'Pistas, letras y sonidos se guardan solo en este navegador. Conecta Google Drive (arriba) o exporta un respaldo desde la Biblioteca.'}<br>Cambio de tono: SoundTouch (LGPL 2.1), © Olli Parviainen y colaboradores.</p>
     </div>
     <div class="mfoot"><button class="primary" id="sClose">Listo</button></div>`, {wide:false});
   const q = x => $(x, m.el);
